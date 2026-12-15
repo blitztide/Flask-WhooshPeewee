@@ -24,6 +24,9 @@ Flask-WhooshPeewee comes with some commands to manage your Whoosh indexes outsid
 flask whoosh rebuild
 ```
 
+# Analyzers and Boosts
+Pass `analyzer` (e.g. Whoosh's `StemmingAnalyzer()`) or `field_boosts` (e.g. `{"title": 2.0}`) to `register`. See the [documentation](docs/analysis.md).
+
 # Contributors
 
 See AUTHORS.md
