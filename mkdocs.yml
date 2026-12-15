@@ -4,6 +4,7 @@ nav:
         - Introduction: index.md
         - Quickstart: quickstart.md
         - Updating Indexes: indexes.md
+        - Analyzers and Boosts: analysis.md
     - Examples:
         - Example Schema: examples/schema.md
         - Simple Search: examples/search.md
@@ -16,6 +17,7 @@ nav:
     - CLI:
         - rebuild: cli/rebuild.md
     - Releases:
+        - 0.1.0: release-0.1.0.md
         - 1.0.0: release-1.0.0.md
 theme:
     name: readthedocs
