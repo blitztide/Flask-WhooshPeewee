@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Any, Iterable, Sequence, Type
+from typing import Any, Iterable, Mapping, Sequence, Type
 
 from peewee import Model
 from whoosh import index
+from whoosh.analysis import Analyzer
 from whoosh.fields import ID, TEXT, Schema
 from whoosh.qparser import MultifieldParser
 from whoosh.query import Query, Every
@@ -26,6 +27,21 @@ class SearchIndex:
         )
 
     The index is completely independent from Peewee's query system.
+
+    `analyzer` is the Whoosh analyzer for every text field, Whoosh's
+    StandardAnalyzer when it is None. A StemmingAnalyzer, for example,
+    lets "escalate" match "escalation".
+
+    `field_boosts` weights matches in some fields above others, e.g.
+    {"title": 2.0}, when a string query is parsed. A boosted field is
+    searched along with the combined `content` field.
+
+    When the index on disk was built with different fields or analyzer,
+    it is created again, empty, and `recreated` is True: an index with
+    the old schema can't take the new documents. Rebuild it to fill it.
+    Creating an index is not safe in two processes at once, so an
+    application with several workers should construct its indexes under
+    a lock.
     """
 
     def __init__(
@@ -36,6 +52,8 @@ class SearchIndex:
         *,
         index_name: str | None = None,
         stored_fields: Sequence[str] | None = None,
+        analyzer: Analyzer | None = None,
+        field_boosts: Mapping[str, float] | None = None,
     ):
         if not issubclass(model, Model):
             raise TypeError(
@@ -54,6 +72,11 @@ class SearchIndex:
         self.stored_fields = tuple(
             stored_fields or ()
         )
+        self.analyzer = analyzer
+        self.field_boosts = dict(
+            field_boosts or {}
+        )
+        self.recreated = False
 
         self.index_dir.mkdir(
             parents=True,
@@ -79,9 +102,19 @@ class SearchIndex:
                     f"'{field_name}'"
                 )
 
-    def _schema(self) -> Schema:
+        for field_name in self.field_boosts:
+            if (
+                field_name != "content"
+                and field_name not in self.fields
+            ):
+                raise ValueError(
+                    "Cannot boost a field that is not "
+                    f"indexed: '{field_name}'"
+                )
+
+    def schema(self) -> Schema:
         """
-        Build the Whoosh schema.
+        Build the Whoosh schema for the configured fields.
         """
 
         schema_fields = {
@@ -91,30 +124,83 @@ class SearchIndex:
             ),
             "content": TEXT(
                 stored=False,
+                analyzer=self.analyzer,
             ),
         }
 
         for field_name in self.fields:
             schema_fields[field_name] = TEXT(
                 stored=field_name in self.stored_fields,
+                analyzer=self.analyzer,
             )
 
         return Schema(**schema_fields)
 
+    def _schema(self) -> Schema:
+        # Kept for applications written against 0.0.2
+        return self.schema()
+
     def _ensure_index(self) -> None:
         """
-        Create the Whoosh index if it does not already exist.
+        Create the Whoosh index if it does not exist, or again if it
+        was built with a different schema.
         """
 
-        if not index.exists_in(
+        schema = self.schema()
+
+        if index.exists_in(
             str(self.index_dir)
         ):
-            index.create_in(
-                str(self.index_dir),
-                self._schema(),
-            )
+            if self._schema_matches(
+                self.open().schema,
+                schema,
+            ):
+                return
 
-    def _open(self):
+            self.recreated = True
+
+        index.create_in(
+            str(self.index_dir),
+            schema,
+        )
+
+    @staticmethod
+    def _schema_matches(
+        existing: Schema,
+        expected: Schema,
+    ) -> bool:
+        """
+        Whether an index's schema has the expected fields and analyzers.
+
+        Whoosh's own schema comparison ignores the analyzers.
+        """
+
+        if set(existing.names()) != set(
+            expected.names()
+        ):
+            return False
+
+        for name in expected.names():
+            old = existing[name]
+            new = expected[name]
+
+            if old != new:
+                return False
+
+            if getattr(
+                old,
+                "analyzer",
+                None,
+            ) != getattr(
+                new,
+                "analyzer",
+                None,
+            ):
+                return False
+
+        return True
+
+    def open(self):
         """
         Open the Whoosh index.
         """
@@ -122,6 +208,10 @@ class SearchIndex:
         return index.open_dir(
             str(self.index_dir)
         )
+
+    def _open(self):
+        # Kept for applications written against 0.0.2
+        return self.open()
 
     # ------------------------------------------------------------------
     # Serialisation
@@ -147,12 +237,13 @@ class SearchIndex:
 
         return str(value)
 
-    def _document_for_object(
+    def document_for(
         self,
         obj: Model,
     ) -> dict[str, Any]:
         """
-        Convert a Peewee model instance into a Whoosh document.
+        Convert a Peewee model instance into the Whoosh document that
+        is indexed for it.
         """
 
         primary_key = self.model._meta.primary_key
@@ -195,6 +286,26 @@ class SearchIndex:
 
         return document
 
+    def _document_for_object(
+        self,
+        obj: Model,
+    ) -> dict[str, Any]:
+        # Kept for applications written against 0.0.2
+        return self.document_for(obj)
+
+    def _check_type(
+        self,
+        obj: Model,
+    ) -> None:
+        if not isinstance(
+            obj,
+            self.model,
+        ):
+            raise TypeError(
+                f"Expected {self.model.__name__}, "
+                f"got {type(obj).__name__}"
+            )
+
     # ------------------------------------------------------------------
     # Primary key conversion
     # ------------------------------------------------------------------
@@ -231,20 +342,13 @@ class SearchIndex:
         Add or replace a model instance in the index.
         """
 
-        if not isinstance(
-            obj,
-            self.model,
-        ):
-            raise TypeError(
-                f"Expected {self.model.__name__}, "
-                f"got {type(obj).__name__}"
-            )
+        self._check_type(obj)
 
-        document = self._document_for_object(
+        document = self.document_for(
             obj
         )
 
-        ix = self._open()
+        ix = self.open()
 
         with ix.writer() as writer:
             writer.update_document(
@@ -261,22 +365,15 @@ class SearchIndex:
         Returns the number of indexed objects.
         """
 
-        ix = self._open()
+        ix = self.open()
         count = 0
 
         with ix.writer() as writer:
             for obj in objects:
-                if not isinstance(
-                    obj,
-                    self.model,
-                ):
-                    raise TypeError(
-                        f"Expected {self.model.__name__}, "
-                        f"got {type(obj).__name__}"
-                    )
+                self._check_type(obj)
 
                 writer.update_document(
-                    **self._document_for_object(obj)
+                    **self.document_for(obj)
                 )
 
                 count += 1
@@ -306,7 +403,7 @@ class SearchIndex:
         else:
             pk = obj_or_pk
 
-        ix = self._open()
+        ix = self.open()
 
         with ix.writer() as writer:
             writer.delete_by_term(
@@ -315,12 +412,49 @@ class SearchIndex:
             )
 
     def clear(self) -> None:
-        ix = self._open()
+        """
+        Remove every document from the index.
+        """
+
+        ix = self.open()
 
         with ix.writer() as writer:
             writer.delete_by_query(
                 Every(),
             )
+
+    def replace_all(
+        self,
+        objects: Iterable[Model],
+    ) -> int:
+        """
+        Replace the whole index with the given model instances.
+
+        The old documents are removed and the new ones added in one
+        commit, so a search never sees the index half rebuilt. If an
+        object fails, nothing is changed.
+
+        Returns the number of indexed objects.
+        """
+
+        ix = self.open()
+        count = 0
+
+        with ix.writer() as writer:
+            writer.delete_by_query(
+                Every(),
+            )
+
+            for obj in objects:
+                self._check_type(obj)
+
+                writer.add_document(
+                    **self.document_for(obj)
+                )
+
+                count += 1
+
+        return count
 
     def rebuild(
         self,
@@ -343,12 +477,10 @@ class SearchIndex:
             )
         """
 
-        self.clear()
-
         if query is None:
             query = self.model.select()
 
-        return self.add_many(query)
+        return self.replace_all(query)
 
     # ------------------------------------------------------------------
     # Searching
@@ -370,13 +502,20 @@ class SearchIndex:
         ):
             return query
 
-        fields = tuple(
-            fields or ("content",)
-        )
+        if fields is None:
+            fields = (
+                "content",
+                *(
+                    name
+                    for name in self.field_boosts
+                    if name != "content"
+                ),
+            )
 
         parser = MultifieldParser(
-            fields,
+            tuple(fields),
             schema=searcher.schema,
+            fieldboosts=self.field_boosts,
         )
 
         return parser.parse(query)
@@ -393,7 +532,7 @@ class SearchIndex:
         Search this model's Whoosh index.
         """
 
-        ix = self._open()
+        ix = self.open()
 
         with ix.searcher() as searcher:
             parsed_query = self._build_query(

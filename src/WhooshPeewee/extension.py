@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Sequence, Type
+from typing import Mapping, Sequence, Type
 
 import click
 from flask import Flask
 from peewee import Model
+from whoosh.analysis import Analyzer
 
 from .index import SearchIndex
 from .multimodel import MultiModelSearch
@@ -211,9 +212,15 @@ class WhooshPeewee:
         fields: Sequence[str],
         index_name: str | None = None,
         stored_fields: Sequence[str] | None = None,
+        analyzer: Analyzer | None = None,
+        field_boosts: Mapping[str, float] | None = None,
     ) -> SearchIndex:
         """
         Register a Peewee model with Whoosh.
+
+        `analyzer` and `field_boosts` are passed to SearchIndex. An
+        index built with other fields or another analyzer is created
+        again, empty; rebuild it to fill it.
         """
 
         name = (
@@ -231,6 +238,8 @@ class WhooshPeewee:
             fields,
             index_name=name,
             stored_fields=stored_fields,
+            analyzer=analyzer,
+            field_boosts=field_boosts,
         )
 
         self.indexes[model] = search_index
